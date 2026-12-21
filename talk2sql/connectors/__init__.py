@@ -2,6 +2,7 @@
 
 from .base import ConnectionFailed, Database, SQLiteDatabase, as_database, normalize_value
 from .config import ENGINES, FIELDS, AuthMethod, ConnectionConfig, Engine, Field
+from .connstr import parse_connection_string
 
 
 def connect(cfg: ConnectionConfig) -> Database:
@@ -33,4 +34,5 @@ def create(cfg: ConnectionConfig) -> Database:
 
 
 __all__ = ["AuthMethod", "ConnectionConfig", "ConnectionFailed", "Database", "ENGINES", "Engine",
-           "FIELDS", "Field", "SQLiteDatabase", "as_database", "connect", "create", "normalize_value"]
+           "FIELDS", "Field", "SQLiteDatabase", "as_database", "connect", "create", "normalize_value",
+           "parse_connection_string"]

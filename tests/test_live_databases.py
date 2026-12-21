@@ -181,3 +181,51 @@ def test_app_end_to_end(live, monkeypatch):
     at.chat_input[0].set_value("Top 3 departments by revenue").run()
     assert not at.exception
     assert any("Top departments." in m.value for m in at.markdown) or at.get("arrow_vega_lite_chart")
+
+
+def _connection_strings(cfg: ConnectionConfig) -> list[str]:
+    """The same database written as each engine's common connection-string formats."""
+    from urllib.parse import quote
+    u, p, h = cfg.username, cfg.password, cfg.host
+    if cfg.engine in ("sqlserver", "azuresql"):
+        port = f",{cfg.port}" if cfg.port else ""
+        tsc = "True" if cfg.trust_server_certificate else "False"
+        if cfg.auth == "windows":
+            return [f"Server={h}{port};Database={cfg.database};Integrated Security=True;TrustServerCertificate={tsc}",
+                    f"Driver={{ODBC Driver 18 for SQL Server}};Server={h}{port};Database={cfg.database};"
+                    f"Trusted_Connection=yes;TrustServerCertificate={'yes' if cfg.trust_server_certificate else 'no'}"]
+        jport = f":{cfg.port}" if cfg.port else ""
+        return [f"Data Source={h}{port};Initial Catalog={cfg.database};User ID={u};Password={p};"
+                f"Encrypt=True;TrustServerCertificate={tsc};Pooling=False;Command Timeout=0",
+                f"Driver={{ODBC Driver 18 for SQL Server}};Server=tcp:{h}{port};Database={cfg.database};"
+                f"UID={u};PWD={{{p}}};TrustServerCertificate={'yes' if cfg.trust_server_certificate else 'no'}",
+                f"jdbc:sqlserver://{h}{jport};databaseName={cfg.database};user={u};password={{{p}}};"
+                f"encrypt=true;trustServerCertificate={tsc.lower()}",
+                f"mssql+pyodbc://{quote(u)}:{quote(p, safe='')}@{h}{jport}/{cfg.database}"
+                f"?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate={'yes' if cfg.trust_server_certificate else 'no'}"]
+    if cfg.engine == "postgres":
+        port = cfg.port or 5432
+        return [f"postgresql://{quote(u)}:{quote(p, safe='')}@{h}:{port}/{cfg.database}",
+                f"host={h} port={port} dbname={cfg.database} user={u} password='{p}'",
+                f"Host={h};Port={port};Database={cfg.database};Username={u};Password={p}",
+                f"jdbc:postgresql://{h}:{port}/{cfg.database}?user={quote(u)}&password={quote(p, safe='')}"]
+    port = cfg.port or 1521
+    return [f"{u}/{p}@{h}:{port}/{cfg.service_name}",
+            f"jdbc:oracle:thin:{u}/{p}@//{h}:{port}/{cfg.service_name}",
+            f"Data Source={h}:{port}/{cfg.service_name};User Id={u};Password={p};",
+            f"oracle+oracledb://{quote(u)}:{quote(p, safe='')}@{h}:{port}/?service_name={cfg.service_name}"]
+
+
+def test_connection_string_formats(live):
+    """Every supported connection-string format reaches the same live database."""
+    from talk2sql.connectors import parse_connection_string
+    engine, cfg, _ = live
+    for text in _connection_strings(cfg):
+        parsed = parse_connection_string(text, engine)
+        db = connect(parsed)
+        try:
+            n = db.run_query("SELECT COUNT(*) AS n FROM departments" if engine != "sqlserver"
+                             else "SELECT COUNT(*) AS n FROM dbo.departments").rows[0][0]
+            assert n == 12, text.split(";")[0]
+        finally:
+            db.close()

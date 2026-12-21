@@ -15,7 +15,9 @@ Authentication:
 
 from __future__ import annotations
 
+import re
 import struct
+import time
 
 from ..db import Column, Table
 from .base import ConnectionFailed, ServerDatabase, sample_rows_sql
@@ -144,12 +146,16 @@ class SqlServerDatabase(ServerDatabase):
         attrs = {}
         if self.cfg.auth == "entra_default":
             attrs[SQL_COPT_SS_ACCESS_TOKEN] = token_struct(get_entra_token(self.cfg))
-        try:
-            conn = pyodbc.connect(conn_str, attrs_before=attrs or None, autocommit=False,
-                                  timeout=int(self.cfg.connect_timeout or 15))
-        except pyodbc.Error as e:
-            raise ConnectionFailed(_clean_odbc_error(e)) from e
-        return conn
+        for attempt in (1, 2):
+            try:
+                return pyodbc.connect(conn_str, attrs_before=attrs or None, autocommit=False,
+                                      timeout=int(self.cfg.connect_timeout or 15))
+            except pyodbc.Error as e:
+                # One retry for network blips (slow DNS "No such host is known", 08001 / 11001).
+                if attempt == 1 and re.search(r"11001|No such host|08001|10060", str(e)):
+                    time.sleep(2)
+                    continue
+                raise ConnectionFailed(_clean_odbc_error(e)) from e
 
     def _begin_read_only(self, conn, cur, timeout_s: float) -> None:
         # T-SQL has no read-only session flag: the guard blocks writes, the transaction is

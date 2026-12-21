@@ -14,6 +14,7 @@ import os
 import streamlit as st
 
 from ..connectors import ENGINES, FIELDS, ConnectionConfig, ConnectionFailed, connect
+from ..connectors.connstr import EXAMPLES, FORMATS, parse_connection_string
 
 ENGINE_ICONS = {"sqlserver": ":material/dns:", "azuresql": ":material/cloud:",
                 "postgres": ":material/storage:", "oracle": ":material/database:"}
@@ -95,18 +96,9 @@ def _drivers_note(engine_key: str) -> None:
             st.caption(f":material/check_circle: {found[-1]} found")
 
 
-@st.dialog("Connect to a database", width="large")
-def connection_dialog() -> None:
-    prev: ConnectionConfig | None = st.session_state.get("server_cfg")
-    engines = list(ENGINES)
-    default_engine = (prev.engine if prev else _env_default("engine", "sqlserver"))
-    engine_key = st.segmented_control(
-        "Database", engines, default=default_engine if default_engine in engines else "sqlserver",
-        format_func=lambda k: ENGINES[k].label, key="cx_engine", width="stretch") or "sqlserver"
+def _details_form(engine_key: str, prev: ConnectionConfig | None):
+    """Field-by-field form. Returns a function that builds the ConnectionConfig."""
     eng = ENGINES[engine_key]
-    st.caption(eng.help)
-    _drivers_note(engine_key)
-
     auth_keys = [a.key for a in eng.auth_methods]
     prev_auth = prev.auth if prev and prev.engine == engine_key else _env_default("auth", auth_keys[0])
     auth_key = st.selectbox("Authentication", auth_keys,
@@ -115,14 +107,9 @@ def connection_dialog() -> None:
     method = eng.auth(auth_key)
     if method.help:
         st.caption(f":material/info: {method.help}")
-    if method.package:
-        try:
-            __import__(method.package.replace("-", "."))
-        except ImportError:
-            st.warning(f"This method needs `pip install {method.package}`.", icon=":material/warning:")
+    _package_note(method.package)
 
     values: dict = {}
-    conn_fields = list(eng.connection_fields)
     if engine_key == "oracle":
         c1, c2 = st.columns([3, 1])
         values["host"] = _widget("host", engine_key, prev, c1)
@@ -136,7 +123,7 @@ def connection_dialog() -> None:
         values["host"] = _widget("host", engine_key, prev, c1)
         values["port"] = _widget("port", engine_key, prev, c2)
         values["database"] = _widget("database", engine_key, prev)
-    conn_fields = set(conn_fields)
+    conn_fields = set(eng.connection_fields)
 
     auth_fields = [k for k in method.fields if k not in conn_fields]
     if auth_fields:
@@ -153,18 +140,123 @@ def connection_dialog() -> None:
         for i, k in enumerate(adv):
             values[k] = _widget(k, engine_key, prev, cols[i % 2])
 
+    def build() -> ConnectionConfig:
+        return ConnectionConfig(engine=engine_key, auth=auth_key,
+                                **{k: (v.strip() if isinstance(v, str) else v)
+                                   for k, v in values.items() if k in _CFG_FIELDS and v is not None})
+    return build
+
+
+def _package_note(package: str) -> None:
+    if not package:
+        return
+    try:
+        __import__(package.replace("-", "."))
+    except ImportError:
+        st.warning(f"This method needs `pip install {package}`.", icon=":material/warning:")
+
+
+def _string_form(engine_key: str):
+    """Paste-a-connection-string form. Returns a builder, or None while the string is invalid."""
+    text = st.text_area(
+        "Connection string", value=_env_default("connection_string", "") or "", key="cx_connstr",
+        height=110, placeholder=EXAMPLES[engine_key],
+        help=f"Accepted: {FORMATS[engine_key]}. Settings talk2sql doesn't need (Pooling, "
+             "Command Timeout, MultipleActiveResultSets …) are ignored; queries always stop after 10 s.")
+    parsed, error = None, None
+    if text.strip():
+        try:
+            parsed = parse_connection_string(text, engine_key)
+        except ConnectionFailed as e:
+            error = str(e)
+    secret_label = {"entra_sp": "Client secret", "wallet": "Database password"}.get(
+        parsed.auth if parsed else "", "Password")
+    needs_secret = bool(parsed) and (
+        (parsed.auth in ("sql", "password", "entra_password", "wallet", "passwordless")
+         and not parsed.password)
+        or (parsed.auth == "entra_sp" and not parsed.client_secret))
+    has_secret = bool(parsed) and bool(parsed.password or parsed.client_secret)
+    secret = ""
+    if needs_secret or has_secret:
+        c1, _ = st.columns(2)
+        secret = c1.text_input(
+            secret_label, type="password", key="cx_cs_password", autocomplete="off",
+            help="Not in the string? Type it here. If the string has one, this replaces it.")
+    with st.expander("Advanced", icon=":material/tune:"):
+        a1, a2 = st.columns(2)
+        schemas = _widget("schemas", engine_key, None, a1)
+        samples = _widget("include_sample_rows", engine_key, None, a2)
+    if not text.strip():
+        st.caption(f":material/info: Paste a {ENGINES[engine_key].label} connection string. "
+                   f"Accepted: {FORMATS[engine_key]}.")
+        return None
+    if error:
+        st.error(f"**Can't read this connection string.** {error}", icon=":material/error:")
+        return None
+    eng = ENGINES[parsed.engine]
+    method = eng.auth(parsed.auth)
+    bits = [eng.label, method.label, parsed.describe().split(" · ", 1)[-1]]
+    if parsed.engine in ("sqlserver", "azuresql"):
+        bits.append(f"Encrypt={parsed.encrypt}" + (" · trust server certificate"
+                                                   if parsed.trust_server_certificate else ""))
+    elif parsed.engine == "postgres":
+        bits.append(f"sslmode={parsed.sslmode}")
+    st.success("**Understood:** " + " · ".join(bits), icon=":material/check_circle:")
+    if parsed.engine != engine_key and {parsed.engine, engine_key} != {"sqlserver", "azuresql"}:
+        st.info(f"This looks like a **{eng.label}** connection string, so it will be used as one.",
+                icon=":material/swap_horiz:")
+    if needs_secret and not secret:
+        st.caption(f":material/key: No {secret_label.lower()} in the string — type it above"
+                   + (" (or leave empty to use .pgpass / PGPASSWORD)." if parsed.auth == "passwordless"
+                      else "."))
+    _package_note(method.package)
+
+    def build() -> ConnectionConfig:
+        cfg = dataclasses.replace(parsed)
+        if secret:
+            if cfg.auth == "entra_sp":
+                cfg.client_secret = secret
+            elif cfg.auth in ("token",):
+                cfg.access_token = secret
+            else:
+                cfg.password = secret
+                if cfg.auth == "passwordless":
+                    cfg.auth = "password"
+        cfg.schemas = (schemas or "").strip()
+        cfg.include_sample_rows = bool(samples)
+        return cfg
+    return build
+
+
+@st.dialog("Connect to a database", width="large")
+def connection_dialog() -> None:
+    prev: ConnectionConfig | None = st.session_state.get("server_cfg")
+    engines = list(ENGINES)
+    default_engine = (prev.engine if prev else _env_default("engine", "sqlserver"))
+    engine_key = st.segmented_control(
+        "Database", engines, default=default_engine if default_engine in engines else "sqlserver",
+        format_func=lambda k: ENGINES[k].label, key="cx_engine", width="stretch") or "sqlserver"
+    st.caption(ENGINES[engine_key].help)
+    _drivers_note(engine_key)
+
+    modes = ["Fill in details", "Paste connection string"]
+    mode = st.segmented_control(
+        "Connect with", modes, key="cx_mode", width="stretch",
+        default=modes[1] if _env_default("connection_string") else modes[0]) or modes[0]
+    build = _string_form(engine_key) if mode == modes[1] else _details_form(engine_key, prev)
+
     st.caption(":material/lock: Credentials stay in this browser session's memory only — never "
                "saved to disk or sent to Gemini. Use a **read-only** database account.")
 
     c1, c2 = st.columns(2)
-    test = c1.button("Test connection", icon=":material/network_check:", width="stretch")
-    go = c2.button("Connect", type="primary", icon=":material/link:", width="stretch")
-    if test or go:
-        cfg = ConnectionConfig(engine=engine_key, auth=auth_key,
-                               **{k: (v.strip() if isinstance(v, str) else v)
-                                  for k, v in values.items() if k in _CFG_FIELDS and v is not None})
+    test = c1.button("Test connection", icon=":material/network_check:", width="stretch",
+                     disabled=build is None)
+    go = c2.button("Connect", type="primary", icon=":material/link:", width="stretch",
+                   disabled=build is None)
+    if (test or go) and build is not None:
+        cfg = build()
         with st.spinner("Connecting…" + (" Complete the sign-in in the window that opens."
-                                         if auth_key == "entra_interactive" else "")):
+                                         if cfg.auth == "entra_interactive" else "")):
             try:
                 db = connect(cfg)
                 info = db.server_info()

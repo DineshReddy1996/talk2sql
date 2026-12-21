@@ -76,6 +76,18 @@ Choose **Database** in the sidebar → **Connect to a database**. Pick the engin
 
 **Drivers** are installed by `requirements.txt` (`pyodbc`, `psycopg`, `oracledb`, `azure-identity`). SQL Server / Azure SQL also need [Microsoft ODBC Driver 18 for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server). Oracle needs nothing else (pure-Python thin mode) unless you use *external* sign-in. AWS IAM needs `pip install boto3`.
 
+### Or paste a connection string
+
+Switch the dialog to **Paste connection string** and paste the string you already use in SSMS, Azure portal, .NET, JDBC, SQLAlchemy or `psql`. talk2sql shows how it understood it (engine, sign-in method, server, database, encryption) before you connect. If the string has no password, a password box appears.
+
+| Database | Accepted formats (examples) |
+|---|---|
+| **SQL Server / Azure SQL** | ADO.NET / SqlClient `Server=tcp:x.database.windows.net,1433;Initial Catalog=db;Authentication=ActiveDirectoryDefault;Encrypt=True` · ODBC `Driver={ODBC Driver 18 for SQL Server};Server=h;Database=db;UID=u;PWD=p` · JDBC `jdbc:sqlserver://h:1433;databaseName=db;integratedSecurity=true` · URL `mssql+pyodbc://u:p@h/db?driver=…` (incl. `odbc_connect=`) |
+| **PostgreSQL** | URI `postgresql://u:p@h:5432/db?sslmode=require` · libpq `host=h dbname=db user=u sslcert=… sslkey=…` · Npgsql `Host=h;Database=db;Username=u;SSL Mode=VerifyFull` · JDBC `jdbc:postgresql://h/db?user=u&ssl=true` |
+| **Oracle** | `user/pass@host:1521/service` · Easy Connect / `tcps://…` · `(DESCRIPTION=…)` · TNS alias · `/@alias` (external) · JDBC `jdbc:oracle:thin:@//h:1521/svc` or `@h:1521:SID` · ODP.NET `Data Source=…;User Id=…;Password=…;TNS_ADMIN=…` · `oracle+oracledb://u:p@h/?service_name=svc` |
+
+Sign-in keywords map to the methods above: `Authentication=SqlPassword`, `ActiveDirectoryPassword` / `Interactive` / `Integrated` / `ServicePrincipal` / `ManagedIdentity` (`MSI`) / `Default` / `WorkloadIdentity`, `Integrated Security=True` / `Trusted_Connection=yes` (Windows; Entra integrated on Azure), Postgres client certificates / Kerberos / passwordless, Oracle wallet and external. Settings talk2sql doesn't need (`Pooling`, `MultipleActiveResultSets`, `Persist Security Info`, `Command Timeout` …) are ignored — queries always stop after 10 s. Pre-fill it with `T2S_CONNECTION_STRING` in `.env`.
+
 **Keep secrets in `.env`** (optional): any form field can be pre-filled with a `T2S_` variable, e.g.
 
 ```ini

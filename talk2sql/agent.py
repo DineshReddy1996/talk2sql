@@ -1,0 +1,188 @@
+"""The NL -> SQL agent: ask Gemini for SQL, run it safely, self-correct on errors."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Callable
+
+from pydantic import BaseModel, Field
+
+from .db import QueryResult, UnsafeQueryError, introspect, run_query, schema_prompt
+
+DEFAULT_MODEL = "gemini-2.5-flash"
+CHART_TYPES = {"bar", "line", "none"}
+
+
+class SqlPlan(BaseModel):
+    """Structured output we ask Gemini to return."""
+
+    answerable: bool = Field(description="False if the schema cannot answer the question.")
+    sql: str = Field(description="One SQLite SELECT statement, or empty if not answerable.")
+    explanation: str = Field(description="One or two plain-English sentences on what the query does.")
+    chart_type: str = Field(description="One of: bar, line, none.")
+    chart_x: str = Field(description="Result column for the x axis, or empty.")
+    chart_y: str = Field(description="Numeric result column for the y axis, or empty.")
+
+
+SYSTEM = """You are an expert data analyst who turns questions into SQLite SQL.
+
+Rules:
+- Write exactly ONE read-only SELECT statement (WITH ... SELECT is fine). Never modify data.
+- Use only tables and columns that exist in the schema. Quote nothing unless needed.
+- SQLite dialect: use strftime('%Y-%m', col) for months, date('now') style functions, || for concat.
+- Give result columns short readable aliases (e.g. total_revenue_inr, month).
+- Round money to 2 decimals. Add ORDER BY for rankings and LIMIT for "top N" questions.
+- If the question is ambiguous, pick the most reasonable reading and say so in the explanation.
+- If the schema cannot answer it, set answerable=false, sql="", and explain what is missing.
+- chart_type: "line" for trends over time, "bar" for comparisons across categories,
+  "none" for single values or wide tables. chart_x / chart_y must be result column aliases.
+"""
+
+
+@dataclass
+class Attempt:
+    sql: str
+    error: str | None = None
+
+
+@dataclass
+class Answer:
+    question: str
+    plan: SqlPlan | None = None
+    result: QueryResult | None = None
+    attempts: list[Attempt] = field(default_factory=list)
+    error: str | None = None
+    insight: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.result is not None and self.error is None
+
+
+# A generator takes (system, prompt) and returns the parsed JSON dict of a SqlPlan.
+Generator = Callable[[str, str], dict]
+
+
+def gemini_generator(api_key: str | None = None, model: str | None = None) -> Generator:
+    """Build a Generator backed by the Gemini API (google-genai SDK)."""
+    from google import genai
+    from google.genai import types
+
+    key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not key:
+        raise RuntimeError("Set GEMINI_API_KEY in your .env file (see .env.example).")
+    client = genai.Client(api_key=key)
+    model_name = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+
+    def generate(system: str, prompt: str) -> dict:
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system,
+                temperature=0.1,
+                response_mime_type="application/json",
+                response_schema=SqlPlan,
+            ),
+        )
+        if isinstance(resp.parsed, SqlPlan):
+            return resp.parsed.model_dump()
+        return json.loads(resp.text)
+
+    def summarize(prompt: str) -> str:
+        resp = client.models.generate_content(
+            model=model_name, contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.3),
+        )
+        return (resp.text or "").strip()
+
+    generate.summarize = summarize  # type: ignore[attr-defined]
+    return generate
+
+
+def _history_block(history: list[tuple[str, str]]) -> str:
+    if not history:
+        return ""
+    lines = ["Previous questions in this conversation (use them to resolve follow-ups):"]
+    for q, sql in history[-3:]:
+        lines.append(f"Q: {q}\nSQL: {sql}")
+    return "\n".join(lines) + "\n\n"
+
+
+class NL2SQLAgent:
+    def __init__(self, db_path: Path | str, generator: Generator, *, max_retries: int = 2,
+                 max_rows: int = 1000, today: date | None = None):
+        self.db_path = Path(db_path)
+        self.generate = generator
+        self.max_retries = max_retries
+        self.max_rows = max_rows
+        self.today = today or date.today()
+        self.schema_text = schema_prompt(introspect(self.db_path))
+
+    def _base_prompt(self, question: str, history: list[tuple[str, str]]) -> str:
+        return (
+            f"Today's date: {self.today.isoformat()}\n\n"
+            f"Database schema:\n{self.schema_text}\n\n"
+            f"{_history_block(history)}"
+            f"Question: {question}"
+        )
+
+    def ask(self, question: str, history: list[tuple[str, str]] | None = None) -> Answer:
+        answer = Answer(question=question)
+        prompt = self._base_prompt(question, history or [])
+
+        for attempt_no in range(self.max_retries + 1):
+            try:
+                plan = SqlPlan.model_validate(self.generate(SYSTEM, prompt))
+            except Exception as e:  # network / quota / bad JSON
+                answer.error = f"Gemini request failed: {e}"
+                return answer
+            if plan.chart_type not in CHART_TYPES:
+                plan.chart_type = "none"
+            answer.plan = plan
+
+            if not plan.answerable or not plan.sql.strip():
+                answer.error = plan.explanation or "This question can't be answered from the data."
+                return answer
+
+            try:
+                answer.result = run_query(self.db_path, plan.sql, max_rows=self.max_rows)
+                answer.attempts.append(Attempt(plan.sql))
+                return answer
+            except (UnsafeQueryError, TimeoutError, Exception) as e:  # noqa: BLE001
+                err = f"{type(e).__name__}: {e}"
+                answer.attempts.append(Attempt(plan.sql, err))
+                if attempt_no == self.max_retries:
+                    answer.error = f"Could not produce a working query. Last error: {err}"
+                    return answer
+                # Self-correction: show the model its SQL and the database error.
+                prompt = (
+                    f"{self._base_prompt(question, history or [])}\n\n"
+                    f"Your previous SQL:\n{plan.sql}\n\n"
+                    f"It failed with this error:\n{err}\n\n"
+                    "Return a corrected query that follows all the rules."
+                )
+        return answer
+
+    def explain_result(self, answer: Answer, max_rows: int = 25) -> str | None:
+        """Ask Gemini for a 1–2 sentence business insight about the result."""
+        summarize = getattr(self.generate, "summarize", None)
+        if not summarize or not answer.ok or not answer.result.rows:
+            return None
+        res = answer.result
+        table = "\n".join([", ".join(res.columns)] +
+                          [", ".join(map(str, r)) for r in res.rows[:max_rows]])
+        prompt = (
+            f"Question: {answer.question}\nSQL result (first {max_rows} rows):\n{table}\n\n"
+            "In at most 2 short sentences, state the key insight with concrete numbers. "
+            "Do not mention SQL. Use ₹ for amounts ending in _inr."
+        )
+        try:
+            answer.insight = summarize(prompt)
+        except Exception:  # noqa: BLE001 - insight is optional
+            answer.insight = None
+        return answer.insight

@@ -19,7 +19,7 @@ _ALLOWED_ACTIONS = {
     sqlite3.SQLITE_SELECT,
     sqlite3.SQLITE_READ,
     sqlite3.SQLITE_FUNCTION,
-    sqlite3.SQLITE_RECURSIVE,
+    getattr(sqlite3, "SQLITE_RECURSIVE", 33),  # WITH RECURSIVE; constant missing in some builds
 }
 _BLOCKED_FUNCTIONS = {"load_extension", "readfile", "writefile", "edit", "fts3_tokenizer"}
 

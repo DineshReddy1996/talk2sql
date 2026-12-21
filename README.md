@@ -2,7 +2,7 @@
 
 Type a question like **"Top 5 customers by revenue last quarter"**. **Gemini** writes the SQL, talk2sql runs it **read-only** against your SQLite database, and you get a table, a chart and a one-line insight.
 
-![CI](../../actions/workflows/ci.yml/badge.svg)
+[![CI](https://github.com/DineshReddy1996/talk2sql/actions/workflows/ci.yml/badge.svg)](https://github.com/DineshReddy1996/talk2sql/actions/workflows/ci.yml)
 
 ## Why this is more than a chat wrapper
 
@@ -19,7 +19,7 @@ Type a question like **"Top 5 customers by revenue last quarter"**. **Gemini** w
 ## Quick start
 
 ```bash
-git clone https://github.com/<you>/talk2sql.git
+git clone https://github.com/DineshReddy1996/talk2sql.git
 cd talk2sql
 python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate

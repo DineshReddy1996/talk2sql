@@ -217,10 +217,15 @@ if not messages and not question and db_path:
                 st.rerun()
     if mode == "demo":
         st.write("")
-        ui.alert("info", "Running in demo mode",
-                 "No Gemini API key found, so the example questions use pre-written SQL "
-                 "(the queries still run for real). Add GEMINI_API_KEY to .env, or paste a key "
-                 "under Settings, to ask anything.")
+        if source == "Sample data":
+            ui.alert("info", "Running in demo mode",
+                     "No Gemini API key found, so the example questions use pre-written SQL "
+                     "(the queries still run for real). Add GEMINI_API_KEY to .env, or paste a "
+                     "key under Settings, to ask anything.")
+        else:
+            ui.alert("info", "Add a Gemini API key to query this database",
+                     "Demo mode only knows the sample shop questions. Add GEMINI_API_KEY to .env, "
+                     "or paste a key under Settings, to ask about your own data.")
 
 for idx, msg in enumerate(messages):
     if msg["role"] == "user":

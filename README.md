@@ -43,6 +43,25 @@ python -m talk2sql "Monthly revenue trend for 2026"
 python -m talk2sql "Which city has the most cancelled orders?" --db path/to/your.db
 ```
 
+## Try it on a hospital database
+
+A second **synthetic** dataset is included (randomly generated: no real patients or records):
+7 tables, 12 departments, 1,500 patients, 8,000 appointments, 1,200 admissions, 5,000 lab tests and about 7,700 bills.
+
+```bash
+python -m talk2sql.samples.hospital        # writes data/hospital.db
+```
+
+In the app, choose **Upload SQLite** and pick `data/hospital.db`. Questions to try:
+
+- Which department earns the most revenue from admissions?
+- Monthly dengue admissions in 2025 and 2026 *(monsoon spike)*
+- Average length of stay by ward type
+- No-show rate by visit type
+- How much is pending in unpaid bills, by insurance provider?
+- Readmission rate by department
+- Busiest day of the week for OPD appointments
+
 ## Example questions
 
 - Top 5 customers by total revenue

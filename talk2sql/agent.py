@@ -9,11 +9,13 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
+StepCallback = Callable[[str], None]
+
 from pydantic import BaseModel, Field
 
 from .db import QueryResult, UnsafeQueryError, introspect, run_query, schema_prompt
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 CHART_TYPES = {"bar", "line", "none"}
 
 
@@ -26,6 +28,8 @@ class SqlPlan(BaseModel):
     chart_type: str = Field(description="One of: bar, line, none.")
     chart_x: str = Field(description="Result column for the x axis, or empty.")
     chart_y: str = Field(description="Numeric result column for the y axis, or empty.")
+    follow_ups: list[str] = Field(
+        description="Up to 3 short, natural follow-up questions a business user might ask next.")
 
 
 SYSTEM = """You are an expert data analyst who turns questions into SQLite SQL.
@@ -34,12 +38,14 @@ Rules:
 - Write exactly ONE read-only SELECT statement (WITH ... SELECT is fine). Never modify data.
 - Use only tables and columns that exist in the schema. Quote nothing unless needed.
 - SQLite dialect: use strftime('%Y-%m', col) for months, date('now') style functions, || for concat.
+- Format the SQL across multiple lines with UPPERCASE keywords and 2-space indentation.
 - Give result columns short readable aliases (e.g. total_revenue_inr, month).
 - Round money to 2 decimals. Add ORDER BY for rankings and LIMIT for "top N" questions.
 - If the question is ambiguous, pick the most reasonable reading and say so in the explanation.
 - If the schema cannot answer it, set answerable=false, sql="", and explain what is missing.
 - chart_type: "line" for trends over time, "bar" for comparisons across categories,
   "none" for single values or wide tables. chart_x / chart_y must be result column aliases.
+- follow_ups: up to 3 short questions (max ~8 words each) answerable from this schema.
 """
 
 
@@ -131,11 +137,14 @@ class NL2SQLAgent:
             f"Question: {question}"
         )
 
-    def ask(self, question: str, history: list[tuple[str, str]] | None = None) -> Answer:
+    def ask(self, question: str, history: list[tuple[str, str]] | None = None,
+            on_step: StepCallback | None = None) -> Answer:
+        step = on_step or (lambda _msg: None)
         answer = Answer(question=question)
         prompt = self._base_prompt(question, history or [])
 
         for attempt_no in range(self.max_retries + 1):
+            step("Writing SQL" if attempt_no == 0 else f"Fixing the query (attempt {attempt_no + 1})")
             try:
                 plan = SqlPlan.model_validate(self.generate(SYSTEM, prompt))
             except Exception as e:  # network / quota / bad JSON
@@ -149,6 +158,7 @@ class NL2SQLAgent:
                 answer.error = plan.explanation or "This question can't be answered from the data."
                 return answer
 
+            step("Running query (read-only)")
             try:
                 answer.result = run_query(self.db_path, plan.sql, max_rows=self.max_rows)
                 answer.attempts.append(Attempt(plan.sql))

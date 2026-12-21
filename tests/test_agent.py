@@ -15,7 +15,7 @@ def db(tmp_path_factory):
 
 def plan(sql, chart="none", x="", y="", answerable=True, explanation="ok"):
     return {"answerable": answerable, "sql": sql, "explanation": explanation,
-            "chart_type": chart, "chart_x": x, "chart_y": y}
+            "chart_type": chart, "chart_x": x, "chart_y": y, "follow_ups": []}
 
 
 class FakeGemini:

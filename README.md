@@ -4,6 +4,10 @@ Type a question like **"Top 5 customers by revenue last quarter"**. **Gemini** w
 
 [![CI](https://github.com/DineshReddy1996/talk2sql/actions/workflows/ci.yml/badge.svg)](https://github.com/DineshReddy1996/talk2sql/actions/workflows/ci.yml)
 
+![talk2sql answering "Top 5 customers by total revenue" with an insight, a ranked bar chart and follow-up suggestions](docs/screenshot.jpg)
+
+> **No API key? It still runs.** Without `GEMINI_API_KEY` the app starts in **demo mode**: the example questions use pre-written SQL that runs against the real sample database.
+
 ## Why this is more than a chat wrapper
 
 | Feature | What happens |
@@ -13,7 +17,8 @@ Type a question like **"Top 5 customers by revenue last quarter"**. **Gemini** w
 | **Self-correcting agent** | If the SQL fails, the database error goes back to Gemini, which fixes the query (up to 2 retries) |
 | **Defence-in-depth safety** | File opened `mode=ro`, `PRAGMA query_only`, and a SQLite **authorizer** that only allows reads. `DROP`, `UPDATE`, `ATTACH`, `PRAGMA` and `load_extension` are blocked. Results are capped at 1,000 rows, and queries are stopped after 10 s |
 | **Follow-up questions** | "now only for Hyderabad" works, because recent Q→SQL pairs are passed as context |
-| **Auto charts** | Line charts for trends and bar charts for comparisons. CSV download |
+| **Analyst-grade output** | An AI insight headline, ranked horizontal bars or time-series area charts, KPI cards for single-row answers, and Indian number formatting (₹1,28,304 · ₹25 L · ₹1.3 Cr) |
+| **Polished UI** | Custom design system: sticky status header, schema explorer with PK/FK badges, follow-up suggestions, friendly error states, mobile layout |
 | **Offline tests + CI** | The agent is tested with a fake Gemini, so CI needs no API key |
 
 ## Quick start
@@ -60,7 +65,11 @@ question ──► schema + sample rows + history ──► Gemini (JSON: sql, c
 | `talk2sql/db.py` | Read-only execution, safety layers, schema introspection |
 | `talk2sql/agent.py` | Prompting, structured output, self-correction loop, insights |
 | `talk2sql/seed.py` | Generates the sample database |
-| `app.py` | Streamlit UI |
+| `talk2sql/formatting.py` | SQL layout, ₹ and lakh/crore formatting, column labels, friendly errors |
+| `talk2sql/ui/` | Design system (CSS), components and Altair charts |
+| `talk2sql/demo.py` | Demo mode with pre-written answers to the example questions |
+| `app.py` | Streamlit page layout |
+| `.streamlit/config.toml` | Theme: colors, Inter font, radius |
 
 ## Cost
 
@@ -76,7 +85,8 @@ pytest -q
 ## Roadmap ideas
 
 - PostgreSQL and MySQL support (with a read-only DB user)
-- Saved questions and a dashboard view
+- Saved questions and a pinned dashboard view
+- Dark theme
 - Gemini Live voice input
 
 ## Security notes

@@ -112,10 +112,28 @@ def alert(kind: str, title: str, text: str) -> None:
       <div class="t2s-alert-text">{escape(text)}</div></div></div>""")
 
 
-def safety_note() -> None:
+SAFETY_TEXT = {
+    "sqlite": "Opened read-only; writes, schema changes and ATTACH are blocked.",
+    "sqlserver": "Only single SELECTs pass; every query runs in a transaction that is rolled back.",
+    "azuresql": "Only single SELECTs pass; every query runs in a transaction that is rolled back.",
+    "postgres": "Only single SELECTs pass, inside a READ ONLY transaction that is rolled back.",
+    "oracle": "Only single SELECTs pass, inside SET TRANSACTION READ ONLY, then rolled back.",
+}
+
+
+def safety_note(engine: str = "sqlite") -> None:
+    extra = "" if engine == "sqlite" else " Best with a read-only database account."
     html(f"""<div class="t2s-safe">{_svg(ICON['shield'], 16, '#047857')}
-      <div><b>Read-only by design.</b> Writes, schema changes and ATTACH are blocked.
-      Max 1,000 rows · 10 s timeout.</div></div>""")
+      <div><b>Read-only by design.</b> {escape(SAFETY_TEXT.get(engine, SAFETY_TEXT['sqlite']))}
+      Max 1,000 rows · 10 s timeout.{extra}</div></div>""")
+
+
+def connection_card(engine: str, description: str, info: str) -> None:
+    detail = description.split(" · ", 1)[1] if " · " in description else description
+    html(f"""<div class="t2s-conn"><div class="t2s-conn-head"><span class="t2s-dot"></span>
+      <b>{escape(engine)}</b><span class="t2s-conn-state">Connected</span></div>
+      <div class="t2s-conn-detail" title="{escape(detail)}">{escape(detail)}</div>
+      {f'<div class="t2s-conn-info" title="{escape(info)}">{escape(info)}</div>' if info else ''}</div>""")
 
 
 # ------------------------------------------------------------------ schema

@@ -22,3 +22,67 @@ jobs:
           cache: pip
       - run: pip install -r requirements-dev.txt
       - run: pytest -q   # offline: uses a fake Gemini, no API key needed
+
+  # Real SQL Server, PostgreSQL and Oracle in throwaway containers.
+  # The passwords below only exist inside these short-lived CI containers.
+  live-databases:
+    runs-on: ubuntu-latest
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: "Ci-Only-Pass1!"
+        ports: ["1433:1433"]
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci-only-pass
+          POSTGRES_DB: talk2sql_demo
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        env:
+          ORACLE_PASSWORD: ci-only-pass
+          APP_USER: demo
+          APP_USER_PASSWORD: ci-only-pass
+        ports: ["1521:1521"]
+        options: >-
+          --health-cmd healthcheck.sh --health-interval 10s --health-timeout 5s --health-retries 30
+    env:
+      T2S_TEST_SQLSERVER: '{"engine":"sqlserver","auth":"sql","host":"localhost","database":"talk2sql_demo","username":"sa","password":"Ci-Only-Pass1!","trust_server_certificate":true}'
+      T2S_TEST_POSTGRES: '{"engine":"postgres","auth":"password","host":"localhost","database":"talk2sql_demo","username":"postgres","password":"ci-only-pass"}'
+      T2S_TEST_ORACLE: '{"engine":"oracle","auth":"password","host":"localhost","service_name":"FREEPDB1","username":"demo","password":"ci-only-pass"}'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Microsoft ODBC Driver 18
+        run: |
+          if ! odbcinst -q -d | grep -q "ODBC Driver 18"; then
+            curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+            curl -fsSL "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list" | sudo tee /etc/apt/sources.list.d/mssql-release.list
+            sudo apt-get update && sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
+          fi
+          odbcinst -q -d
+      - run: pip install -r requirements-dev.txt
+      - name: Create the SQL Server test database
+        run: |
+          python - <<'PY'
+          import time, pyodbc
+          cs = ("Driver={ODBC Driver 18 for SQL Server};Server=localhost;UID=sa;PWD={Ci-Only-Pass1!};"
+                "TrustServerCertificate=yes")
+          for i in range(60):
+              try:
+                  c = pyodbc.connect(cs, autocommit=True, timeout=5)
+                  break
+              except pyodbc.Error:
+                  time.sleep(3)
+          c.execute("IF DB_ID('talk2sql_demo') IS NULL CREATE DATABASE talk2sql_demo")
+          print("SQL Server ready")
+          PY
+      - run: pytest -q -rs tests/test_live_databases.py

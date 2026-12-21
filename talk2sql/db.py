@@ -48,9 +48,15 @@ class Column:
 class Table:
     name: str
     columns: list[Column]
-    row_count: int
+    row_count: int | None                   # None = unknown (e.g. a view, or no statistics)
     foreign_keys: list[tuple[str, str, str]] = field(default_factory=list)  # (col, ref_table, ref_col)
     sample_rows: list[tuple] = field(default_factory=list)
+    schema: str = ""                        # dbo / public / HR … (blank for SQLite)
+    kind: str = "table"                     # table | view
+
+    @property
+    def qualified(self) -> str:
+        return f"{self.schema}.{self.name}" if self.schema else self.name
 
 
 def _connect_ro(db_path: Path | str) -> sqlite3.Connection:
@@ -147,7 +153,8 @@ def schema_prompt(tables: list[Table]) -> str:
     """Compact text description of the schema for the LLM prompt."""
     parts = []
     for t in tables:
-        lines = [f"TABLE {t.name}  ({t.row_count} rows)"]
+        size = f"~{t.row_count:,} rows" if t.row_count is not None else "row count unknown"
+        lines = [f"{t.kind.upper()} {t.qualified}  ({size})"]
         fk_map = {c: f"{rt}.{rc}" for c, rt, rc in t.foreign_keys}
         for c in t.columns:
             extra = []
@@ -158,7 +165,13 @@ def schema_prompt(tables: list[Table]) -> str:
             lines.append(f"  - {c.name} {c.type} {' '.join(extra)}".rstrip())
         if t.sample_rows:
             lines.append("  sample rows:")
+            from .connectors.base import normalize_value  # local import: avoids a cycle
             for row in t.sample_rows:
-                lines.append("    " + repr(tuple(row)))
+                vals = tuple(_clip(normalize_value(v)) for v in row)
+                lines.append("    " + repr(vals))
         parts.append("\n".join(lines))
     return "\n\n".join(parts)
+
+
+def _clip(v, n: int = 60):
+    return v[:n] + "…" if isinstance(v, str) and len(v) > n else v

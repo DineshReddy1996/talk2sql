@@ -2,3 +2,13 @@ google-genai>=1.0
 streamlit>=1.40
 pandas>=2.2
 python-dotenv>=1.0
+sqlglot>=25.0              # read-only SQL check for server databases
+
+# Database drivers
+pyodbc>=5.1                # SQL Server / Azure SQL (needs Microsoft ODBC Driver 17 or 18)
+psycopg[binary]>=3.2       # PostgreSQL
+oracledb>=2.0              # Oracle (thin mode: no Oracle client needed)
+azure-identity>=1.17       # Microsoft Entra ID tokens (Azure SQL / Azure PostgreSQL)
+
+# Optional:
+# boto3                    # AWS IAM sign-in for RDS / Aurora PostgreSQL

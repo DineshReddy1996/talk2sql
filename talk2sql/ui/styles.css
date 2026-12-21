@@ -166,3 +166,15 @@ header[data-testid="stHeader"] { background: transparent; }
   .t2s-topbar { padding-left: 2.6rem; }
   .t2s-title { font-size: 1.15rem; }
 }
+
+/* ---------- database connection card ---------- */
+.t2s-conn { background: #fff; border: 1px solid var(--t2s-border); border-radius: 12px;
+  padding: .7rem .8rem; margin-bottom: .55rem; box-shadow: 0 1px 2px rgba(16,24,40,.04); }
+.t2s-conn-head { display: flex; align-items: center; gap: .45rem; font-size: .9rem; color: var(--t2s-ink, #111827); }
+.t2s-conn-state { margin-left: auto; font-size: .68rem; font-weight: 600; color: #047857; background: #ECFDF5;
+  border: 1px solid #A7F3D0; border-radius: 999px; padding: .05rem .5rem; }
+.t2s-conn .t2s-dot { width: 8px; height: 8px; border-radius: 50%; background: #10B981;
+  box-shadow: 0 0 0 3px #D1FAE5; flex: none; }
+.t2s-conn-detail, .t2s-conn-info { font-size: .78rem; color: var(--t2s-ink-2, #4B5563); margin-top: .3rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t2s-conn-info { color: var(--t2s-muted, #64748B); font-size: .72rem; margin-top: .15rem; }

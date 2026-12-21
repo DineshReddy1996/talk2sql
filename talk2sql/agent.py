@@ -16,7 +16,8 @@ StepCallback = Callable[[str], None]
 
 from pydantic import BaseModel, Field
 
-from .db import QueryResult, UnsafeQueryError, introspect, run_query, schema_prompt
+from .connectors.base import ConnectionFailed, Database, as_database
+from .db import QueryResult, UnsafeQueryError, schema_prompt
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 CHART_TYPES = {"bar", "line", "none"}
@@ -26,7 +27,7 @@ class SqlPlan(BaseModel):
     """Structured output we ask Gemini to return."""
 
     answerable: bool = Field(description="False if the schema cannot answer the question.")
-    sql: str = Field(description="One SQLite SELECT statement, or empty if not answerable.")
+    sql: str = Field(description="One read-only SELECT statement in the database's dialect, or empty.")
     explanation: str = Field(description="One or two plain-English sentences on what the query does.")
     chart_type: str = Field(description="One of: bar, line, none.")
     chart_x: str = Field(description="Result column for the x axis, or empty.")
@@ -35,12 +36,43 @@ class SqlPlan(BaseModel):
         description="Up to 3 short, natural follow-up questions a business user might ask next.")
 
 
-SYSTEM = """You are an expert data analyst who turns questions into SQLite SQL.
+DIALECT_RULES = {
+    "sqlite": "SQLite dialect: strftime('%Y-%m', col) for months, date('now') style functions, "
+              "|| for concat, LIMIT n for top-N.",
+    "sqlserver": "Microsoft SQL Server T-SQL: SELECT TOP (n) for top-N (no LIMIT), "
+                 "CONVERT(char(7), col, 126) for 'YYYY-MM' months (never FORMAT(): it is very slow), "
+                 "DATEFROMPARTS(YEAR(col), MONTH(col), 1) for month start dates, "
+                 "GETDATE(), DATEADD/DATEDIFF, CONCAT() or + for strings. Use schema-qualified "
+                 "names like dbo.table. ORDER BY in a CTE/subquery needs TOP. Bracket-quote names "
+                 "with spaces or reserved words ([Order]). Cast to DECIMAL(18,2) before ROUND on "
+                 "averages of integers (integer division truncates).",
+    "postgres": "PostgreSQL: LIMIT n for top-N, to_char(col, 'YYYY-MM') or date_trunc('month', col) "
+                "for months, CURRENT_DATE, interval arithmetic, || for concat, ILIKE for "
+                "case-insensitive search. Use schema-qualified names (public.table). Double-quote "
+                "mixed-case identifiers. ROUND(x::numeric, 2) for floats; cast to numeric before "
+                "dividing integers.",
+    "oracle": "Oracle SQL: FETCH FIRST n ROWS ONLY for top-N (no LIMIT, no TOP), "
+              "TO_CHAR(col, 'YYYY-MM') or TRUNC(col, 'MM') for months, SYSDATE, ADD_MONTHS, "
+              "|| for concat, NVL. Use schema-qualified names (OWNER.TABLE). Unquoted identifiers "
+              "are upper case; double-quote only names that are not. Column aliases without AS "
+              "for tables; no trailing semicolon. Dates: DATE 'YYYY-MM-DD' literals.",
+}
+DIALECT_RULES["azuresql"] = DIALECT_RULES["sqlserver"]
+DIALECT_NAMES = {"sqlite": "SQLite", "sqlserver": "SQL Server (T-SQL)", "azuresql": "Azure SQL (T-SQL)",
+                 "postgres": "PostgreSQL", "oracle": "Oracle"}
+
+
+def system_prompt(engine: str = "sqlite") -> str:
+    return SYSTEM_TEMPLATE.format(dialect_name=DIALECT_NAMES.get(engine, engine),
+                                  dialect_rules=DIALECT_RULES.get(engine, DIALECT_RULES["sqlite"]))
+
+
+SYSTEM_TEMPLATE = """You are an expert data analyst who turns questions into {dialect_name} SQL.
 
 Rules:
 - Write exactly ONE read-only SELECT statement (WITH ... SELECT is fine). Never modify data.
 - Use only tables and columns that exist in the schema. Quote nothing unless needed.
-- SQLite dialect: use strftime('%Y-%m', col) for months, date('now') style functions, || for concat.
+- {dialect_rules}
 - Format the SQL across multiple lines with UPPERCASE keywords and 2-space indentation.
 - Give result columns short readable aliases (e.g. total_revenue_inr, month).
 - Round money to 2 decimals. Add ORDER BY for rankings and LIMIT for "top N" questions.
@@ -50,6 +82,7 @@ Rules:
   "none" for single values or wide tables. chart_x / chart_y must be result column aliases.
 - follow_ups: up to 3 short questions (max ~8 words each) answerable from this schema.
 """
+SYSTEM = system_prompt("sqlite")   # backwards compatible
 
 
 @dataclass
@@ -165,10 +198,12 @@ def _history_block(history: list[tuple[str, str]]) -> str:
 
 
 class NL2SQLAgent:
-    def __init__(self, db_path: Path | str, generator: Generator, *, max_retries: int = 2,
+    def __init__(self, db: Database | Path | str, generator: Generator, *, max_retries: int = 2,
                  max_rows: int = 1000, today: date | None = None, api_retries: int = 3,
                  backoff_s: float = 1.5, sleep: Callable[[float], None] = time.sleep):
-        self.db_path = Path(db_path)
+        self.db = as_database(db)
+        self.engine = self.db.engine
+        self.system = system_prompt(self.engine)
         self.generate = generator
         self.max_retries = max_retries          # SQL self-correction rounds
         self.api_retries = api_retries          # retries of a busy/overloaded Gemini call
@@ -176,11 +211,13 @@ class NL2SQLAgent:
         self.sleep = sleep
         self.max_rows = max_rows
         self.today = today or date.today()
-        self.schema_text = schema_prompt(introspect(self.db_path))
+        tables = self.db.introspect(sample_rows=3 if self.db.include_sample_rows else 0)
+        self.schema_text = schema_prompt(tables)
 
     def _base_prompt(self, question: str, history: list[tuple[str, str]]) -> str:
         return (
             f"Today's date: {self.today.isoformat()}\n\n"
+            f"Database: {DIALECT_NAMES.get(self.engine, self.engine)}\n"
             f"Database schema:\n{self.schema_text}\n\n"
             f"{_history_block(history)}"
             f"Question: {question}"
@@ -210,7 +247,7 @@ class NL2SQLAgent:
             step("Writing SQL" if attempt_no == 0 else f"Fixing the query (attempt {attempt_no + 1})")
             try:
                 plan = SqlPlan.model_validate(
-                    self._call_llm(self.generate, SYSTEM, prompt, step=step))
+                    self._call_llm(self.generate, self.system, prompt, step=step))
             except Exception as e:  # network / quota / bad JSON
                 answer.error = f"Gemini request failed: {e}"
                 answer.retryable = is_transient(e)
@@ -228,8 +265,12 @@ class NL2SQLAgent:
 
             step("Running query (read-only)")
             try:
-                answer.result = run_query(self.db_path, plan.sql, max_rows=self.max_rows)
+                answer.result = self.db.run_query(plan.sql, max_rows=self.max_rows)
                 answer.attempts.append(Attempt(plan.sql))
+                return answer
+            except ConnectionFailed as e:            # not the SQL's fault: don't ask Gemini
+                answer.attempts.append(Attempt(plan.sql, str(e)))
+                answer.error = f"Database connection failed: {e}"
                 return answer
             except (UnsafeQueryError, TimeoutError, Exception) as e:  # noqa: BLE001
                 err = f"{type(e).__name__}: {e}"

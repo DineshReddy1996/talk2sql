@@ -10,13 +10,15 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from talk2sql import NL2SQLAgent, gemini_generator, introspect
-from talk2sql.agent import DEFAULT_MODEL, Answer
+from talk2sql import NL2SQLAgent, gemini_generator
+from talk2sql.agent import DEFAULT_MODEL, DIALECT_NAMES, Answer
+from talk2sql.connectors import ENGINES, Database, SQLiteDatabase
 from talk2sql.demo import EXAMPLES, demo_generator
 from talk2sql.formatting import format_sql, friendly_error, indian_group
 from talk2sql.seed import DEFAULT_DB, build
 from talk2sql.ui import components as ui
 from talk2sql.ui.charts import build_chart
+from talk2sql.ui.connect import ENGINE_ICONS, connection_dialog, disconnect
 
 load_dotenv()
 st.set_page_config(page_title="talk2sql · Ask your data", page_icon=":material/database:",
@@ -27,15 +29,25 @@ SUGGESTION_ICONS = [":material/leaderboard:", ":material/trending_up:", ":materi
                     ":material/assignment_return:", ":material/groups:", ":material/payments:"]
 
 
+def get_agent(db: Database, mode: str, api_key: str, model: str) -> NL2SQLAgent:
+    """One agent per browser session + database (server connections hold this user's credentials,
+    so they are never shared between sessions through st.cache_resource)."""
+    key = (db.key, mode, hash(api_key), model)
+    cache = st.session_state.setdefault("agents", {})
+    if key not in cache:
+        cache.clear()
+        gen = demo_generator() if mode == "demo" else gemini_generator(api_key=api_key, model=model)
+        cache[key] = NL2SQLAgent(db, gen)
+    return cache[key]
+
+
 @st.cache_resource(show_spinner=False)
-def get_agent(db_path: str, mode: str, api_key: str, model: str) -> NL2SQLAgent:
-    gen = demo_generator() if mode == "demo" else gemini_generator(api_key=api_key, model=model)
-    return NL2SQLAgent(db_path, gen)
+def sqlite_source(path: str, mtime: float, name: str) -> SQLiteDatabase:
+    return SQLiteDatabase(path, name=name)
 
 
-@st.cache_data(show_spinner=False)
-def load_schema(db_path: str, mtime: float):
-    return introspect(db_path, sample_rows=0)
+def rows_label(n: int | None) -> str:
+    return "rows unknown" if n is None else f"{indian_group(n)} rows"
 
 
 def sample_db() -> Path:
@@ -52,37 +64,69 @@ with st.sidebar:
     ui.brand()
 
     ui.section("Data source")
-    source = st.segmented_control("Data source", ["Sample data", "Upload SQLite"],
-                                  default="Sample data", label_visibility="collapsed",
-                                  width="stretch") or "Sample data"
-    db_path: Path | None = None
+    source = st.segmented_control("Data source", ["Sample data", "SQLite file", "Database"],
+                                  default=st.session_state.get("source", "Sample data"),
+                                  label_visibility="collapsed", width="stretch",
+                                  key="source") or "Sample data"
+    db: Database | None = None
     db_name = ""
     if source == "Sample data":
-        db_path, db_name = sample_db(), "Sample shop (India e-commerce)"
-    else:
+        p = sample_db()
+        db, db_name = sqlite_source(str(p), p.stat().st_mtime, "Sample shop"), "Sample shop (India e-commerce)"
+    elif source == "SQLite file":
         up = st.file_uploader("SQLite file", type=["db", "sqlite", "sqlite3"],
                               label_visibility="collapsed")
         if up is not None:
             tmp = Path(tempfile.gettempdir()) / f"talk2sql_{up.file_id}.db"
             if not tmp.exists():
                 tmp.write_bytes(up.getvalue())
-            db_path, db_name = tmp, up.name
+            db, db_name = sqlite_source(str(tmp), tmp.stat().st_mtime, up.name), up.name
         else:
             st.caption("Drop a .db / .sqlite file. It stays on this machine.")
+    else:
+        db = st.session_state.get("server_db")
+        if db is None:
+            st.caption("SQL Server · Azure SQL · PostgreSQL · Oracle — with Windows, SQL, "
+                       "Microsoft Entra ID, certificate, IAM, wallet and token sign-in.")
+            if st.button("Connect to a database", icon=":material/add_link:", type="primary",
+                         width="stretch"):
+                connection_dialog()
+        else:
+            cfg = st.session_state.server_cfg
+            db_name = cfg.database or cfg.service_name or cfg.sid or cfg.dsn or cfg.host
+            ui.connection_card(ENGINES[cfg.engine].label, cfg.describe(),
+                               st.session_state.get("server_info", ""))
+            c1, c2, c3 = st.columns(3)
+            if c1.button("", icon=":material/edit:", width="stretch", key="cx_edit",
+                         help="Edit connection"):
+                connection_dialog()
+            if c2.button("", icon=":material/refresh:", width="stretch", key="cx_reload",
+                         help="Reload schema (after tables change)"):
+                db.introspect(refresh=True)
+                st.session_state.pop("agents", None)
+                st.rerun()
+            if c3.button("", icon=":material/link_off:", width="stretch", key="cx_close",
+                         help="Disconnect"):
+                disconnect()
+                st.rerun()
+        if st.session_state.get("connect_warning"):
+            ui.alert("warn", "No tables found", st.session_state.pop("connect_warning"))
 
     tables = []
-    if db_path:
+    if db is not None:
         try:
-            tables = load_schema(str(db_path), db_path.stat().st_mtime)
+            tables = db.introspect()
         except Exception as e:  # noqa: BLE001
             ui.alert("error", "Can't read this database", str(e))
-            db_path = None
+            db = None
 
     if tables:
-        ui.section(f"Schema · {len(tables)} tables")
+        many_schemas = len({t.schema for t in tables}) > 1
+        ui.section(f"Schema · {len(tables)} {'objects' if any(t.kind == 'view' for t in tables) else 'tables'}")
         for t in tables:
-            with st.expander(f"{t.name}  ·  {indian_group(t.row_count)} rows",
-                             icon=":material/table_chart:"):
+            name = t.qualified if many_schemas else t.name
+            with st.expander(f"{name}  ·  {rows_label(t.row_count) if t.kind == 'table' else 'view'}",
+                             icon=":material/table_chart:" if t.kind == "table" else ":material/view_list:"):
                 ui.schema_table(t)
 
     ui.section("Settings")
@@ -96,7 +140,7 @@ with st.sidebar:
     api_key = env_key or typed_key
     mode = "live" if api_key else "demo"
 
-    ui.safety_note()
+    ui.safety_note(db.engine if db is not None else "sqlite")
     st.write("")
     if st.button("New conversation", icon=":material/add_comment:", width="stretch"):
         st.session_state.messages = []
@@ -184,28 +228,29 @@ def render_follow_ups(ans: Answer, idx: int) -> None:
 
 
 # ================================================================== main
-total_rows = sum(t.row_count for t in tables)
+total_rows = sum(t.row_count or 0 for t in tables)
 status = ("", "Gemini connected") if mode == "live" else ("demo", "Demo mode")
+engine_label = DIALECT_NAMES.get(db.engine, "") if db is not None else ""
 ui.topbar("Ask your data",
-          f"{db_name} · {len(tables)} tables · {indian_group(total_rows)} rows" if db_path
-          else "Choose a database to begin",
+          f"{engine_label} · {db_name} · {len(tables)} tables · {indian_group(total_rows)} rows"
+          if db is not None else "Choose a database to begin",
           [status, ("none", model if mode == "live" else "No API key")])
 
 messages = st.session_state.messages
 question = st.chat_input("Ask a question, e.g. Which city had the highest revenue last quarter?",
-                         disabled=db_path is None)
+                         disabled=db is None)
 if st.session_state.pending:
     question, st.session_state.pending = st.session_state.pending, None
 
-if not messages and not question and db_path:
+if not messages and not question and db is not None:
     ui.hero(db_name)
-    largest = max(tables, key=lambda t: t.row_count) if tables else None
+    largest = max(tables, key=lambda t: t.row_count or 0) if tables else None
     ui.kpis([
         ("Tables", str(len(tables)), "in this database"),
         ("Total rows", indian_group(total_rows), "across all tables"),
         ("Columns", str(sum(len(t.columns) for t in tables)), "available to query"),
         ("Largest table", largest.name if largest else "—",
-         f"{indian_group(largest.row_count)} rows" if largest else ""),
+         rows_label(largest.row_count) if largest else ""),
     ])
     if source == "Sample data":
         ui.subhead("Try one of these")
@@ -235,7 +280,7 @@ for idx, msg in enumerate(messages):
         with st.chat_message("assistant", avatar=":material/database:"):
             render_answer(msg["content"], idx)
 
-if question and db_path:
+if question and db is not None:
     history = [(m["content"].question, m["content"].attempts[-1].sql)
                for m in messages if m["role"] == "assistant" and m["content"].ok]
     messages.append({"role": "user", "content": question})
@@ -245,7 +290,7 @@ if question and db_path:
         holder = st.empty()
         with holder.status("Reading the schema…", expanded=False) as status_box:
             try:
-                agent = get_agent(str(db_path), mode, api_key, model)
+                agent = get_agent(db, mode, api_key, model)
                 ans = agent.ask(question, history, on_step=lambda m: status_box.update(label=f"{m}…"))
                 if want_insight and ans.ok and ans.result.rows:
                     status_box.update(label="Writing the insight…")

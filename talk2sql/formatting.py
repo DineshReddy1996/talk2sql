@@ -100,6 +100,10 @@ def format_sql(sql: str) -> str:
 def friendly_error(message: str) -> tuple[str, str]:
     """Map a raw error to (headline, what to do)."""
     m = message.lower()
+    if m.startswith("database connection failed"):
+        return ("Lost the connection to the database",
+                "Use Reload or Edit next to the connection in the sidebar to reconnect, then ask again. "
+                + message.split(":", 1)[-1].strip()[:200])
     if "404" in m and ("model" in m or "not_found" in m):
         return ("This Gemini model isn't available",
                 "Open Settings in the sidebar and pick a current model, for example "

@@ -77,3 +77,9 @@ def test_every_demo_example_runs(tmp_path):
         assert agent.explain_result(ans)
     assert len(agent.ask("Which product category sells best in Hyderabad?").attempts) == 2
     assert not agent.ask("what's the weather").ok
+
+
+def test_friendly_error_for_overload():
+    title, hint = friendly_error("Gemini request failed: 503 UNAVAILABLE. This model is currently "
+                                 "experiencing high demand.")
+    assert title == "Gemini is busy right now" and "Try again" in hint

@@ -85,5 +85,80 @@ def test_follow_up_history_in_prompt(db):
 def test_generator_exception_is_reported(db):
     def boom(system, prompt):
         raise RuntimeError("429 quota exceeded")
-    ans = NL2SQLAgent(db, boom).ask("x")
-    assert not ans.ok and "429" in ans.error
+    ans = NL2SQLAgent(db, boom, sleep=lambda s: None).ask("x")
+    assert not ans.ok and "429" in ans.error and ans.retryable
+
+
+# ------------------------------------------------------------------ busy / overload handling
+class Busy(Exception):
+    """Mimics google.genai.errors.ServerError for a 503 high-demand response."""
+    def __init__(self, code=503):
+        super().__init__(f"{code} UNAVAILABLE. This model is currently experiencing high demand.")
+        self.code = code
+
+
+def flaky(failures, then, code=503):
+    calls = {"n": 0}
+
+    def gen(system, prompt):
+        calls["n"] += 1
+        if calls["n"] <= failures:
+            raise Busy(code)
+        return then
+    gen.calls = calls
+    return gen
+
+
+def test_retries_busy_gemini_then_succeeds(db):
+    sleeps, steps = [], []
+    gen = flaky(2, plan("SELECT COUNT(*) AS n FROM orders"))
+    agent = NL2SQLAgent(db, gen, sleep=sleeps.append, backoff_s=1.5)
+    ans = agent.ask("count", on_step=steps.append)
+    assert ans.ok and gen.calls["n"] == 3
+    assert len(sleeps) == 2 and sleeps[1] > sleeps[0] >= 1.5        # exponential backoff
+    assert any("Gemini is busy" in s for s in steps)
+
+
+def test_gives_up_after_api_retries_and_marks_retryable(db):
+    gen = flaky(99, plan("SELECT 1 AS x"))
+    ans = NL2SQLAgent(db, gen, sleep=lambda s: None, api_retries=3).ask("x")
+    assert not ans.ok and ans.retryable and gen.calls["n"] == 4
+    assert "503" in ans.error
+
+
+def test_non_transient_errors_are_not_retried(db):
+    gen = flaky(99, plan("SELECT 1 AS x"), code=400)
+    ans = NL2SQLAgent(db, gen, sleep=lambda s: None).ask("x")
+    assert not ans.ok and not ans.retryable and gen.calls["n"] == 1
+
+
+def test_is_transient():
+    from talk2sql.agent import is_transient
+    assert is_transient(Busy(503)) and is_transient(Busy(429))
+    assert not is_transient(Busy(400)) and not is_transient(Busy(404))
+    assert is_transient(RuntimeError("503 UNAVAILABLE high demand"))
+    assert not is_transient(ValueError("no such column: foo"))
+
+
+def test_fallback_model_used_when_primary_overloaded(monkeypatch, db):
+    """gemini_generator tries GEMINI_FALLBACK_MODELS when the primary model is busy."""
+    from types import SimpleNamespace
+
+    from talk2sql.agent import gemini_generator
+
+    seen = []
+
+    class FakeModels:
+        def generate_content(self, model, contents, config):
+            seen.append(model)
+            if model == "primary-model":
+                raise Busy(503)
+            return SimpleNamespace(parsed=None, text='{"answerable": true, "sql": "SELECT 1 AS x", '
+                                   '"explanation": "", "chart_type": "none", "chart_x": "", '
+                                   '"chart_y": "", "follow_ups": []}')
+
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "backup-model")
+    gen = gemini_generator(model="primary-model", client=SimpleNamespace(models=FakeModels()))
+    ans = NL2SQLAgent(db, gen, sleep=lambda s: None, api_retries=0).ask("x")
+    assert ans.ok and ans.model_used == "backup-model"
+    assert seen == ["primary-model", "backup-model"]

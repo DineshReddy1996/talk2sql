@@ -110,7 +110,13 @@ def render_answer(ans: Answer, idx: int) -> None:
             ui.alert("info", "This data can't answer that", ans.error)
         else:
             title, hint = friendly_error(ans.error)
-            ui.alert("error", title, hint)
+            ui.alert("warn" if ans.retryable else "error", title, hint)
+            if ans.retryable and st.button("Try again", key=f"retry_{idx}", type="primary",
+                                           icon=":material/refresh:"):
+                # Drop the failed question + answer, then ask again.
+                st.session_state.messages = st.session_state.messages[:max(0, idx - 1)]
+                st.session_state.pending = ans.question
+                st.rerun()
             with st.expander("Technical details", icon=":material/bug_report:"):
                 st.code(ans.error, language="text", wrap_lines=True)
                 for i, a in enumerate(ans.attempts, 1):
@@ -156,6 +162,8 @@ def render_answer(ans: Answer, idx: int) -> None:
              ("", f"{res.elapsed_ms:.0f} ms"), ("ok", "Read-only")]
     if len(ans.attempts) > 1:
         chips.append(("warn", f"Self-corrected ×{len(ans.attempts) - 1}"))
+    if ans.model_used:
+        chips.append(("warn", f"Answered by fallback {ans.model_used}"))
     if res.truncated:
         chips.append(("warn", "Showing first 1,000 rows"))
     ui.meta(chips)

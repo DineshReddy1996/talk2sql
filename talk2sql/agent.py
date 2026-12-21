@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import re
+import time
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -63,6 +66,8 @@ class Answer:
     attempts: list[Attempt] = field(default_factory=list)
     error: str | None = None
     insight: str | None = None
+    retryable: bool = False          # True when the failure was temporary (e.g. 503 overload)
+    model_used: str | None = None    # set when a fallback model answered
 
     @property
     def ok(self) -> bool:
@@ -72,41 +77,81 @@ class Answer:
 # A generator takes (system, prompt) and returns the parsed JSON dict of a SqlPlan.
 Generator = Callable[[str, str], dict]
 
+# Errors worth retrying: overload / rate limit / transient server faults.
+TRANSIENT_CODES = {429, 500, 502, 503, 504}
+_TRANSIENT_RE = re.compile(
+    r"\b(429|500|502|503|504)\b|unavailable|high demand|overloaded|resource_exhausted|"
+    r"deadline_exceeded|temporarily|try again later", re.I)
 
-def gemini_generator(api_key: str | None = None, model: str | None = None) -> Generator:
-    """Build a Generator backed by the Gemini API (google-genai SDK)."""
-    from google import genai
+
+def is_transient(error: BaseException) -> bool:
+    """True for errors that usually go away if you wait a moment (e.g. 503 high demand)."""
+    code = getattr(error, "code", None)
+    if isinstance(code, int):
+        return code in TRANSIENT_CODES
+    return bool(_TRANSIENT_RE.search(str(error)))
+
+
+def gemini_generator(api_key: str | None = None, model: str | None = None,
+                     client=None) -> Generator:
+    """Build a Generator backed by the Gemini API (google-genai SDK).
+    ``client`` can be injected (tests); otherwise one is created from the API key."""
     from google.genai import types
 
-    key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if not key:
-        raise RuntimeError("Set GEMINI_API_KEY in your .env file (see .env.example).")
-    client = genai.Client(api_key=key)
-    model_name = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+    if client is None:
+        from google import genai
+
+        key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        if not key:
+            raise RuntimeError("Set GEMINI_API_KEY in your .env file (see .env.example).")
+        client = genai.Client(api_key=key)
+    primary = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+    # Optional comma-separated backups tried when the primary model is overloaded.
+    fallbacks = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()]
+    models = [primary] + [m for m in fallbacks if m != primary]
+
+    def _with_fallback(call):
+        last: Exception | None = None
+        for name in models:
+            try:
+                result = call(name)
+                generate.last_model = name  # type: ignore[attr-defined]
+                return result
+            except Exception as e:  # noqa: BLE001
+                last = e
+                if not is_transient(e):
+                    raise
+        raise last  # type: ignore[misc]
 
     def generate(system: str, prompt: str) -> dict:
-        resp = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system,
-                temperature=0.1,
-                response_mime_type="application/json",
-                response_schema=SqlPlan,
-            ),
-        )
-        if isinstance(resp.parsed, SqlPlan):
-            return resp.parsed.model_dump()
-        return json.loads(resp.text)
+        def call(name: str) -> dict:
+            resp = client.models.generate_content(
+                model=name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system,
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                    response_schema=SqlPlan,
+                ),
+            )
+            if isinstance(resp.parsed, SqlPlan):
+                return resp.parsed.model_dump()
+            return json.loads(resp.text)
+        return _with_fallback(call)
 
     def summarize(prompt: str) -> str:
-        resp = client.models.generate_content(
-            model=model_name, contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.3),
-        )
-        return (resp.text or "").strip()
+        def call(name: str) -> str:
+            resp = client.models.generate_content(
+                model=name, contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.3),
+            )
+            return (resp.text or "").strip()
+        return _with_fallback(call)
 
     generate.summarize = summarize  # type: ignore[attr-defined]
+    generate.primary_model = primary  # type: ignore[attr-defined]
+    generate.last_model = primary  # type: ignore[attr-defined]
     return generate
 
 
@@ -121,10 +166,14 @@ def _history_block(history: list[tuple[str, str]]) -> str:
 
 class NL2SQLAgent:
     def __init__(self, db_path: Path | str, generator: Generator, *, max_retries: int = 2,
-                 max_rows: int = 1000, today: date | None = None):
+                 max_rows: int = 1000, today: date | None = None, api_retries: int = 3,
+                 backoff_s: float = 1.5, sleep: Callable[[float], None] = time.sleep):
         self.db_path = Path(db_path)
         self.generate = generator
-        self.max_retries = max_retries
+        self.max_retries = max_retries          # SQL self-correction rounds
+        self.api_retries = api_retries          # retries of a busy/overloaded Gemini call
+        self.backoff_s = backoff_s
+        self.sleep = sleep
         self.max_rows = max_rows
         self.today = today or date.today()
         self.schema_text = schema_prompt(introspect(self.db_path))
@@ -137,6 +186,20 @@ class NL2SQLAgent:
             f"Question: {question}"
         )
 
+    def _call_llm(self, fn, *args, step: StepCallback, retries: int | None = None):
+        """Call Gemini, waiting and retrying (exponential backoff + jitter) on transient errors."""
+        retries = self.api_retries if retries is None else retries
+        delay = self.backoff_s
+        for i in range(retries + 1):
+            try:
+                return fn(*args)
+            except Exception as e:  # noqa: BLE001
+                if i == retries or not is_transient(e):
+                    raise
+                step(f"Gemini is busy, retrying in {delay:.0f}s ({i + 1}/{retries})")
+                self.sleep(delay + random.uniform(0, 0.5))
+                delay *= 2
+
     def ask(self, question: str, history: list[tuple[str, str]] | None = None,
             on_step: StepCallback | None = None) -> Answer:
         step = on_step or (lambda _msg: None)
@@ -146,10 +209,15 @@ class NL2SQLAgent:
         for attempt_no in range(self.max_retries + 1):
             step("Writing SQL" if attempt_no == 0 else f"Fixing the query (attempt {attempt_no + 1})")
             try:
-                plan = SqlPlan.model_validate(self.generate(SYSTEM, prompt))
+                plan = SqlPlan.model_validate(
+                    self._call_llm(self.generate, SYSTEM, prompt, step=step))
             except Exception as e:  # network / quota / bad JSON
                 answer.error = f"Gemini request failed: {e}"
+                answer.retryable = is_transient(e)
                 return answer
+            used = getattr(self.generate, "last_model", None)
+            if used and used != getattr(self.generate, "primary_model", used):
+                answer.model_used = used
             if plan.chart_type not in CHART_TYPES:
                 plan.chart_type = "none"
             answer.plan = plan
@@ -192,7 +260,7 @@ class NL2SQLAgent:
             "Do not mention SQL. Use ₹ for amounts ending in _inr."
         )
         try:
-            answer.insight = summarize(prompt)
+            answer.insight = self._call_llm(summarize, prompt, step=lambda _m: None, retries=1)
         except Exception:  # noqa: BLE001 - insight is optional
             answer.insight = None
         return answer.insight

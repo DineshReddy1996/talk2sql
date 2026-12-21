@@ -107,6 +107,11 @@ def friendly_error(message: str) -> tuple[str, str]:
     if "api key" in m or "api_key" in m or "401" in m or "permission_denied" in m or "403" in m:
         return ("Gemini rejected the API key",
                 "Check GEMINI_API_KEY in your .env file, or create a new key in Google AI Studio.")
+    if any(w in m for w in ("503", "unavailable", "high demand", "overloaded", "500 internal",
+                            "502", "504", "deadline_exceeded")):
+        return ("Gemini is busy right now",
+                "Google's servers are under heavy load. This is temporary: talk2sql already "
+                "retried a few times. Try again in a few seconds.")
     if "429" in m or "resource_exhausted" in m or "quota" in m:
         return ("Gemini rate limit or quota reached",
                 "Wait a minute and try again. If billing is on, check your prepay credit balance "
@@ -122,4 +127,4 @@ def friendly_error(message: str) -> tuple[str, str]:
                 "talk2sql only runs read-only questions.")
     if "demo mode" in m:
         return ("Demo mode", message)
-    return ("Something went wrong", message)
+    return ("Something went wrong", "See the technical details below.")

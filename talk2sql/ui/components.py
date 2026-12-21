@@ -106,7 +106,8 @@ def meta(chips: list[tuple[str, str]]) -> None:
 
 def alert(kind: str, title: str, text: str) -> None:
     icon, color = (ICON["alert"], "#B91C1C") if kind == "error" else (ICON["info"], "#B45309")
-    html(f"""<div class="t2s-alert {kind}"><div class="t2s-alert-icon">{_svg(icon, 16, color)}</div>
+    css_kind = "info" if kind == "warn" else kind
+    html(f"""<div class="t2s-alert {css_kind}"><div class="t2s-alert-icon">{_svg(icon, 16, color)}</div>
       <div><div class="t2s-alert-title">{escape(title)}</div>
       <div class="t2s-alert-text">{escape(text)}</div></div></div>""")
 

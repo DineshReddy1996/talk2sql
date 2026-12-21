@@ -16,6 +16,7 @@ Type a question like **"Top 5 customers by revenue last quarter"**. **Gemini** w
 | **Structured output** | Gemini returns JSON (`sql`, `explanation`, `chart_type`, axes) that is validated with Pydantic |
 | **Self-correcting agent** | If the SQL fails, the database error goes back to Gemini, which fixes the query (up to 2 retries) |
 | **Defence-in-depth safety** | File opened `mode=ro`, `PRAGMA query_only`, and a SQLite **authorizer** that only allows reads. `DROP`, `UPDATE`, `ATTACH`, `PRAGMA` and `load_extension` are blocked. Results are capped at 1,000 rows, and queries are stopped after 10 s |
+| **Resilient to Gemini outages** | Busy or overloaded responses (503, 429, 5xx) are retried with exponential backoff and jitter. Optional `GEMINI_FALLBACK_MODELS` lets another model answer, and a **Try again** button appears if it still fails |
 | **Follow-up questions** | "now only for Hyderabad" works, because recent Q→SQL pairs are passed as context |
 | **Analyst-grade output** | An AI insight headline, ranked horizontal bars or time-series area charts, KPI cards for single-row answers, and Indian number formatting (₹1,28,304 · ₹25 L · ₹1.3 Cr) |
 | **Polished UI** | Custom design system: sticky status header, schema explorer with PK/FK badges, follow-up suggestions, friendly error states, mobile layout |

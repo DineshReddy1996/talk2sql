@@ -96,20 +96,15 @@ def _drivers_note(engine_key: str) -> None:
             st.caption(f":material/check_circle: {found[-1]} found")
 
 
+def _heading(text: str) -> None:
+    st.markdown(f'<div class="t2s-dialog-steps">{text}</div>', unsafe_allow_html=True)
+
+
 def _details_form(engine_key: str, prev: ConnectionConfig | None):
     """Field-by-field form. Returns a function that builds the ConnectionConfig."""
     eng = ENGINES[engine_key]
-    auth_keys = [a.key for a in eng.auth_methods]
-    prev_auth = prev.auth if prev and prev.engine == engine_key else _env_default("auth", auth_keys[0])
-    auth_key = st.selectbox("Authentication", auth_keys,
-                            index=auth_keys.index(prev_auth) if prev_auth in auth_keys else 0,
-                            format_func=lambda k: eng.auth(k).label, key="cx_auth")
-    method = eng.auth(auth_key)
-    if method.help:
-        st.caption(f":material/info: {method.help}")
-    _package_note(method.package)
-
     values: dict = {}
+    _heading("Server")
     if engine_key == "oracle":
         c1, c2 = st.columns([3, 1])
         values["host"] = _widget("host", engine_key, prev, c1)
@@ -124,6 +119,17 @@ def _details_form(engine_key: str, prev: ConnectionConfig | None):
         values["port"] = _widget("port", engine_key, prev, c2)
         values["database"] = _widget("database", engine_key, prev)
     conn_fields = set(eng.connection_fields)
+
+    _heading("Sign-in")
+    auth_keys = [a.key for a in eng.auth_methods]
+    prev_auth = prev.auth if prev and prev.engine == engine_key else _env_default("auth", auth_keys[0])
+    auth_key = st.selectbox("Authentication", auth_keys,
+                            index=auth_keys.index(prev_auth) if prev_auth in auth_keys else 0,
+                            format_func=lambda k: eng.auth(k).label, key="cx_auth")
+    method = eng.auth(auth_key)
+    if method.help:
+        st.caption(f":material/info: {method.help}")
+    _package_note(method.package)
 
     auth_fields = [k for k in method.fields if k not in conn_fields]
     if auth_fields:
@@ -233,18 +239,21 @@ def connection_dialog() -> None:
     prev: ConnectionConfig | None = st.session_state.get("server_cfg")
     engines = list(ENGINES)
     default_engine = (prev.engine if prev else _env_default("engine", "sqlserver"))
+    _heading("Database")
     engine_key = st.segmented_control(
-        "Database", engines, default=default_engine if default_engine in engines else "sqlserver",
+        "Database", engines, label_visibility="collapsed", default=default_engine if default_engine in engines else "sqlserver",
         format_func=lambda k: ENGINES[k].label, key="cx_engine", width="stretch") or "sqlserver"
     st.caption(ENGINES[engine_key].help)
     _drivers_note(engine_key)
 
     modes = ["Fill in details", "Paste connection string"]
+    _heading("Connect with")
     mode = st.segmented_control(
-        "Connect with", modes, key="cx_mode", width="stretch",
+        "Connect with", modes, key="cx_mode", width="stretch", label_visibility="collapsed",
         default=modes[1] if _env_default("connection_string") else modes[0]) or modes[0]
     build = _string_form(engine_key) if mode == modes[1] else _details_form(engine_key, prev)
 
+    st.divider()
     st.caption(":material/lock: Credentials stay in this browser session's memory only — never "
                "saved to disk or sent to Gemini. Use a **read-only** database account.")
 

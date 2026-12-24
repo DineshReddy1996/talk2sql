@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from talk2sql import NL2SQLAgent, gemini_generator
+from talk2sql import NL2SQLAgent, __version__, gemini_generator
 from talk2sql.agent import DEFAULT_MODEL, DIALECT_NAMES, Answer
 from talk2sql.connectors import ENGINES, Database, SQLiteDatabase
 from talk2sql.demo import EXAMPLES, demo_generator
@@ -61,7 +61,10 @@ st.session_state.setdefault("pending", None)
 
 # ================================================================== sidebar
 with st.sidebar:
-    ui.brand()
+    ui.brand(__version__)
+    if st.button("New conversation", icon=":material/edit_square:", width="stretch", key="new_chat"):
+        st.session_state.messages = []
+        st.rerun()
 
     ui.section("Data source")
     source = st.segmented_control("Data source", ["Sample data", "SQLite file", "Database"],
@@ -122,12 +125,24 @@ with st.sidebar:
 
     if tables:
         many_schemas = len({t.schema for t in tables}) > 1
-        ui.section(f"Schema · {len(tables)} {'objects' if any(t.kind == 'view' for t in tables) else 'tables'}")
-        for t in tables:
+        ui.section("Schema", f"{len(tables)} {'objects' if any(t.kind == 'view' for t in tables) else 'tables'}")
+        shown = tables
+        if len(tables) > 8:
+            q = st.text_input("Search tables", key="schema_q", placeholder="Search tables or columns",
+                              label_visibility="collapsed", icon=":material/search:").strip().lower()
+            if q:
+                shown = [t for t in tables if q in t.qualified.lower()
+                         or any(q in c.name.lower() for c in t.columns)]
+                if not shown:
+                    st.caption("No table or column matches.")
+        limit = 40
+        for t in shown[:limit]:
             name = t.qualified if many_schemas else t.name
             with st.expander(f"{name}  ·  {rows_label(t.row_count) if t.kind == 'table' else 'view'}",
                              icon=":material/table_chart:" if t.kind == "table" else ":material/view_list:"):
                 ui.schema_table(t)
+        if len(shown) > limit:
+            ui.more_tables(len(shown) - limit)
 
     ui.section("Settings")
     env_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
@@ -141,10 +156,6 @@ with st.sidebar:
     mode = "live" if api_key else "demo"
 
     ui.safety_note(db.engine if db is not None else "sqlite")
-    st.write("")
-    if st.button("New conversation", icon=":material/add_comment:", width="stretch"):
-        st.session_state.messages = []
-        st.rerun()
 
 
 # ================================================================== answer rendering
@@ -171,6 +182,15 @@ def render_answer(ans: Answer, idx: int) -> None:
 
     plan, res = ans.plan, ans.result
     df = pd.DataFrame(res.rows, columns=res.columns)
+    chips = [("rows:", f"{indian_group(len(df))} row{'s' if len(df) != 1 else ''}"),
+             ("ms:", f"{res.elapsed_ms:.0f} ms"), ("ok:ok", "Read-only")]
+    if len(ans.attempts) > 1:
+        chips.append(("fix:warn", f"Self-corrected ×{len(ans.attempts) - 1}"))
+    if ans.model_used:
+        chips.append(("warn", f"Fallback model {ans.model_used}"))
+    if res.truncated:
+        chips.append(("warn", "First 1,000 rows"))
+    ui.answer_head(chips)
     if ans.insight:
         ui.insight(ans.insight)
     ui.explanation(plan.explanation)
@@ -182,7 +202,8 @@ def render_answer(ans: Answer, idx: int) -> None:
         ui.single_row_kpis(df)
 
     chart = build_chart(df, plan.chart_type, plan.chart_x, plan.chart_y) if not df.empty else None
-    tabs = st.tabs((["Chart"] if chart is not None else []) + ["Table", "SQL"])
+    tabs = st.tabs(([":material/bar_chart: Chart"] if chart is not None else [])
+                   + [":material/table_rows: Table", ":material/code: SQL"])
     i = 0
     if chart is not None:
         with tabs[0]:
@@ -202,15 +223,6 @@ def render_answer(ans: Answer, idx: int) -> None:
             for a in failed:
                 st.code(f"-- {a.error}\n{format_sql(a.sql)}", language="sql", wrap_lines=True)
 
-    chips = [("", f"{indian_group(len(df))} row{'s' if len(df) != 1 else ''}"),
-             ("", f"{res.elapsed_ms:.0f} ms"), ("ok", "Read-only")]
-    if len(ans.attempts) > 1:
-        chips.append(("warn", f"Self-corrected ×{len(ans.attempts) - 1}"))
-    if ans.model_used:
-        chips.append(("warn", f"Answered by fallback {ans.model_used}"))
-    if res.truncated:
-        chips.append(("warn", "Showing first 1,000 rows"))
-    ui.meta(chips)
     render_follow_ups(ans, idx)
 
 
@@ -218,7 +230,7 @@ def render_follow_ups(ans: Answer, idx: int) -> None:
     follow = [f for f in (ans.plan.follow_ups if ans.plan else []) if f.strip()][:3]
     if not follow:
         return
-    st.write("")
+    ui.followups_label()
     cols = st.columns(len(follow))
     for j, (col, q) in enumerate(zip(cols, follow)):
         if col.button(q, key=f"fu_{idx}_{j}", icon=":material/subdirectory_arrow_right:",
@@ -229,48 +241,53 @@ def render_follow_ups(ans: Answer, idx: int) -> None:
 
 # ================================================================== main
 total_rows = sum(t.row_count or 0 for t in tables)
+total_cols = sum(len(t.columns) for t in tables)
 status = ("", "Gemini connected") if mode == "live" else ("demo", "Demo mode")
 engine_label = DIALECT_NAMES.get(db.engine, "") if db is not None else ""
-ui.topbar("Ask your data",
-          f"{engine_label} · {db_name} · {len(tables)} tables · {indian_group(total_rows)} rows"
-          if db is not None else "Choose a database to begin",
-          [status, ("none", model if mode == "live" else "No API key")])
+if db is not None:
+    ui.topbar(db_name, [engine_label, source],
+              [(str(len(tables)), "tables"), (indian_group(total_rows), "rows"), (str(total_cols), "columns")],
+              [status, ("mono", model) if mode == "live" else ("none", "No API key")])
+else:
+    ui.topbar("No database selected", [source], [], [status])
 
 messages = st.session_state.messages
-question = st.chat_input("Ask a question, e.g. Which city had the highest revenue last quarter?",
-                         disabled=db is None)
+question = st.chat_input("Ask a question about your data…  e.g. Which city had the highest revenue "
+                         "last quarter?", disabled=db is None)
 if st.session_state.pending:
     question, st.session_state.pending = st.session_state.pending, None
 
+if not messages and not question and db is None:
+    ui.alert("info", "Choose a database to begin",
+             "Upload a SQLite file, or connect to SQL Server, Azure SQL, PostgreSQL or Oracle "
+             "from the sidebar.")
+
 if not messages and not question and db is not None:
-    ui.hero(db_name)
     largest = max(tables, key=lambda t: t.row_count or 0) if tables else None
-    ui.kpis([
+    ui.welcome(db_name, [
         ("Tables", str(len(tables)), "in this database"),
         ("Total rows", indian_group(total_rows), "across all tables"),
-        ("Columns", str(sum(len(t.columns) for t in tables)), "available to query"),
+        ("Columns", str(total_cols), "available to query"),
         ("Largest table", largest.name if largest else "—",
          rows_label(largest.row_count) if largest else ""),
     ])
+    if mode == "demo":
+        if source == "Sample data":
+            ui.alert("info", "Demo mode — no Gemini API key",
+                     "The example questions below use pre-written SQL (the queries still run for real). "
+                     "Add GEMINI_API_KEY to .env, or paste a key under Settings, to ask anything.")
+        else:
+            ui.alert("info", "Add a Gemini API key to query this database",
+                     "Demo mode only knows the sample shop questions. Add GEMINI_API_KEY to .env, "
+                     "or paste a key under Settings, to ask about your own data.")
     if source == "Sample data":
-        ui.subhead("Try one of these")
+        ui.subhead("Try a question")
         cols = st.columns(2)
         for k, ex in enumerate(EXAMPLES):
             if cols[k % 2].button(ex, key=f"suggest_{k}", icon=SUGGESTION_ICONS[k % 6],
                                   width="stretch"):
                 st.session_state.pending = ex
                 st.rerun()
-    if mode == "demo":
-        st.write("")
-        if source == "Sample data":
-            ui.alert("info", "Running in demo mode",
-                     "No Gemini API key found, so the example questions use pre-written SQL "
-                     "(the queries still run for real). Add GEMINI_API_KEY to .env, or paste a "
-                     "key under Settings, to ask anything.")
-        else:
-            ui.alert("info", "Add a Gemini API key to query this database",
-                     "Demo mode only knows the sample shop questions. Add GEMINI_API_KEY to .env, "
-                     "or paste a key under Settings, to ask about your own data.")
 
 for idx, msg in enumerate(messages):
     if msg["role"] == "user":
